@@ -1,0 +1,12 @@
+/build/
+/target/*.o
+/target/*.ko
+/target/*.mod
+/target/*.mod.c
+/target/.*.cmd
+/target/Module.symvers
+/target/modules.order
+/target/target_ctl
+/target/target_hbm
+/runs/
+.DS_Store
