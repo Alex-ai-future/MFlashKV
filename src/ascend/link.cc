@@ -119,6 +119,8 @@ int open_npu(Connection& c, unsigned physical_device, const HccpDevEidInfo& sour
     QpCreateAttr qp{};
     qp.scqHandle = qp.rcqHandle = qp.srqHandle = c.npu_cq;
     qp.rqDepth = shm::UDMA_RQ_DEPTH_DEFAULT;
+    // A full NVMe wave uses at most depth - 1 one-block payload WQEs.
+    static_assert(shm::UDMA_SQ_DEPTH_DEFAULT >= depth);
     qp.sqDepth = shm::UDMA_SQ_DEPTH_DEFAULT;
     qp.transportMode = CONN_RM;
     qp.ub.mode = JETTY_MODE_USER_CTL_NORMAL;

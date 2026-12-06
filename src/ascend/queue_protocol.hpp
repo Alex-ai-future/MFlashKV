@@ -21,23 +21,26 @@ MFLASH_QUEUE_FN inline void fill_status(MFLASH_QUEUE_GM Status* s, unsigned n, R
         set_status(s[i], code);
 }
 
-// Each transfer returns after local completion. On a transport failure the queue
-// cannot be reused, even if the failure occurred before the NVMe doorbell.
+// Each transfer group returns after local completion. A transport failure faults the link.
 template <class Transport>
 MFLASH_QUEUE_FN inline bool publish(Transport& xfer, MFLASH_QUEUE_GM Link* l,
                                     MFLASH_QUEUE_GM const Request* r, MFLASH_QUEUE_GM Status* s, unsigned n,
                                     uint8_t op) {
-    for (unsigned i = 0; i < n; ++i)
-        if (r[i].block_id >= l->geometry.block_count)
-            return false;
     const unsigned lbas = page_bytes / l->geometry.lba_bytes;
     const unsigned tail = l->tail;
     for (unsigned i = 0; i < n; ++i) {
-        nvme::fill_rw(l->staging[i], op, nvme::advance_cid(l->next_cid, i), l->geometry.nsid,
-                      l->geometry.slot_dma[i], l->geometry.first_block + r[i].block_id, lbas);
-        if (op == nvme::kWrite && !xfer.write_page(i, uintptr_t(r[i].address))) {
-            l->fault = 1;
+        const uint64_t block = r[i].block_id;
+        if (block >= l->geometry.block_count)
             return false;
+        nvme::fill_rw(l->staging[i], op, nvme::advance_cid(l->next_cid, i), l->geometry.nsid,
+                      l->geometry.slot_dma[i], l->geometry.first_block + block, lbas);
+    }
+    if (op == nvme::kWrite) {
+        for (unsigned i = 0; i < n; ++i) {
+            if (!xfer.write_page(i, uintptr_t(r[i].address))) {
+                l->fault = 1;
+                return false;
+            }
         }
     }
     const unsigned first = n < depth - tail ? n : depth - tail;
@@ -63,29 +66,51 @@ template <class Transport>
 MFLASH_QUEUE_FN inline bool retire(Transport& xfer, MFLASH_QUEUE_GM Link* l, MFLASH_QUEUE_GM const Request* r,
                                    MFLASH_QUEUE_GM Status* s, unsigned max_polls) {
     bool nvme_error = false;
+    uint32_t seen[(depth + 31) / 32]{};
+    uint16_t pages[depth];
     unsigned done = 0, stale = 0;
     while (done < l->count && stale < max_polls) {
-        auto& c = l->snapshot;
-        if (!xfer.read_cq(l->head, &c))
+        // Read a contiguous CQ prefix, stopping at wrap so its entries share one phase.
+        const unsigned left = l->count - done;
+        const unsigned n = left < depth - l->head ? left : depth - l->head;
+        if (!xfer.read_cq(l->head, l->snapshot, n))
             break;
-        if ((c.status & 1u) != l->phase) {
-            ++stale;
-            continue;
-        }
-        const unsigned slot = nvme::cid_slot(c.cid, l->base_cid);
-        if (c.sq_id != l->geometry.qid || c.sq_head >= depth || slot >= l->count ||
-            s[slot].code != Result::Pending)
-            break;
-        if (c.status >> 1) {
-            set_status(s[slot], Result::NvmeError, c.status);
-            nvme_error = true;
-        } else {
-            if (l->opcode == nvme::kRead && !xfer.read_page(slot, uintptr_t(r[slot].address)))
+
+        unsigned ready = 0, page_count = 0;
+        bool invalid = false;
+        for (; ready < n; ++ready) {
+            const auto& c = l->snapshot[ready];
+            if ((c.status & 1u) != l->phase) {
+                ++stale;
                 break;
-            set_status(s[slot], Result::Success);
+            }
+            const unsigned slot = nvme::cid_slot(c.cid, l->base_cid);
+            const uint32_t bit = 1u << (slot % 32);
+            if (c.sq_id != l->geometry.qid || c.sq_head >= depth || slot >= l->count ||
+                (seen[slot / 32] & bit)) {
+                invalid = true;
+                break;
+            }
+            seen[slot / 32] |= bit;
+            if (c.status >> 1) {
+                set_status(s[slot], Result::NvmeError, c.status);
+                nvme_error = true;
+            } else if (l->opcode == nvme::kRead) {
+                pages[page_count++] = slot;
+            } else {
+                set_status(s[slot], Result::Success);
+            }
         }
-        ++done;
-        if (++l->head == depth) {
+
+        if (!xfer.read_pages(r, pages, page_count))
+            break;
+        for (unsigned i = 0; i < page_count; ++i)
+            set_status(s[pages[i]], Result::Success);
+        if (invalid)
+            break;
+        done += ready;
+        l->head += ready;
+        if (l->head == depth) {
             l->head = 0;
             l->phase ^= 1;
         }

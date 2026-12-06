@@ -24,7 +24,7 @@ struct Link {
     uint32_t tail, head, phase, next_cid;
     uint32_t batch_count, count, base_cid, opcode, fault;
     alignas(64) nvme::Command staging[depth];
-    alignas(64) nvme::Completion snapshot;
+    alignas(64) nvme::Completion snapshot[depth];
     Doorbell doorbell;
     alignas(64) uint32_t ordering_word;
 };

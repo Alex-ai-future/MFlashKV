@@ -10,16 +10,15 @@ namespace mflashkv::ascend {
 // One AIV owns the dedicated HCCP jetty from publication through retirement.
 class UdmaTransfers {
     __gm__ UdmaEndpoint& endpoint_;
+    static constexpr uint32_t completion = 1u << 5;
+    static constexpr uint32_t control_flags = 2u | (1u << 3) | completion;
 
-    __aicore__ bool transfer(bool write, unsigned region, unsigned offset, __gm__ void* local,
-                             unsigned bytes) {
+    __aicore__ void prepare(uint32_t head, bool write, unsigned region, unsigned offset,
+                             __gm__ void* local, unsigned bytes, uint32_t flags) {
         auto& q = endpoint_.queue;
         const auto& r = endpoint_.regions[region];
-        const uint32_t head = q.head;
         auto* wqe = (__gm__ uint64_t*)(q.sq + (head % q.sq_depth) * 64);
 
-        // Strong placement order, fence after prior READ, and a completion for each WR.
-        constexpr uint32_t flags = 2u | (1u << 3) | (1u << 5);
         const uint32_t dw0 = (flags << 16) | (1u << 28) | (1u << 29);
         const uint32_t dw1 = (write ? 3u : 6u) << 8;
         const uint32_t dw2 = endpoint_.tpn | (1u << 24);
@@ -31,30 +30,45 @@ class UdmaTransfers {
         wqe[5] = r.address + offset;
         wqe[6] = bytes;
         wqe[7] = (uint64_t)local;
-        dcci_cachelines((GM_ADDR)local, bytes);
-        dcci_cachelines((GM_ADDR)wqe, 64);
-        q.head = head + 1;
-        dcci_cachelines((GM_ADDR)&q.head, sizeof(q.head));
-        st_dev(head + 1, (__gm__ uint32_t*)q.sqdb, 0);
+    }
+
+    // Only the last WQE requests a completion. A successful checkpoint retires the group.
+    __aicore__ bool submit_and_wait(uint32_t head) {
+        auto& q = endpoint_.queue;
+        q.head = head;
+        dcci_cacheline((GM_ADDR)&q.head);
+        st_dev(head, (__gm__ uint32_t*)q.sqdb, 0);
 
         const uint32_t tail = q.tail;
         auto* cqe = (__gm__ volatile uint32_t*)(q.cq + (tail % q.cq_depth) * 64);
-        // A reset/failed jetty may never deliver a CQE. Keep the fault local to this link.
         for (unsigned retry = 0; retry < 1000000; ++retry) {
-            dcci_cachelines((GM_ADDR)cqe, 64);
+            dcci_cacheline((GM_ADDR)cqe);
             const uint32_t word = cqe[0];
             if (((word >> 2) & 1) == ((tail / q.cq_depth) & 1))
                 continue;
             if (word >> 16)
                 return false;
             q.tail = tail + 1;
-            st_dev((tail + 1) & 0xffffff, (__gm__ uint32_t*)q.cqdb, 0);
-            dcci_cachelines((GM_ADDR)&q.tail, sizeof(q.tail));
-            if (!write)
-                dcci_cachelines((GM_ADDR)local, bytes);
+            st_dev(q.tail & 0xffffff, (__gm__ uint32_t*)q.cqdb, 0);
+            dcci_cacheline((GM_ADDR)&q.tail);
             return true;
         }
         return false;
+    }
+
+    __aicore__ bool transfer(bool write, unsigned region, unsigned offset, __gm__ void* local,
+                             unsigned bytes) {
+        const uint32_t head = endpoint_.queue.head;
+        prepare(head, write, region, offset, local, bytes, control_flags);
+        // The SDK range includes the cache line containing addr + length.
+        dcci_cachelines((GM_ADDR)local, bytes - 1);
+        const auto& q = endpoint_.queue;
+        dcci_cacheline((GM_ADDR)(q.sq + (head % q.sq_depth) * 64));
+        if (!submit_and_wait(head + 1))
+            return false;
+        if (!write)
+            dcci_cachelines((GM_ADDR)local, bytes - 1);
+        return true;
     }
 
   public:
@@ -62,8 +76,25 @@ class UdmaTransfers {
     __aicore__ bool write_page(unsigned slot, uintptr_t address) {
         return transfer(true, MFLASHKV_URMA_DATA, slot * page_bytes, (__gm__ void*)address, page_bytes);
     }
-    __aicore__ bool read_page(unsigned slot, uintptr_t address) {
-        return transfer(false, MFLASHKV_URMA_DATA, slot * page_bytes, (__gm__ void*)address, page_bytes);
+    __aicore__ bool read_pages(__gm__ const Request* requests, const uint16_t* slots, unsigned n) {
+        if (!n)
+            return true;
+        if (n == 1)
+            return transfer(false, MFLASHKV_URMA_DATA, slots[0] * page_bytes, requests[slots[0]].address,
+                            page_bytes);
+        const uint32_t head = endpoint_.queue.head;
+        for (unsigned i = 0; i < n; ++i) {
+            const unsigned slot = slots[i];
+            prepare(head + i, false, MFLASHKV_URMA_DATA, slot * page_bytes, requests[slot].address,
+                    page_bytes, i + 1 == n ? completion : 0);
+        }
+        // Clean this AIV's WQEs and destination lines before DMA, then discard
+        // cached data after completion. The pages may span separate allocations.
+        dcci_entire_cache();
+        if (!submit_and_wait(head + n))
+            return false;
+        dcci_entire_cache();
+        return true;
     }
     __aicore__ bool write_sq(unsigned tail, __gm__ nvme::Command* src, unsigned n) {
         return transfer(true, MFLASHKV_URMA_SQ, tail * sizeof(*src), src, n * sizeof(*src));
@@ -71,8 +102,8 @@ class UdmaTransfers {
     __aicore__ bool read_sq_word(unsigned slot, __gm__ uint32_t* dst) {
         return transfer(false, MFLASHKV_URMA_SQ, slot * sizeof(nvme::Command), dst, sizeof(*dst));
     }
-    __aicore__ bool read_cq(unsigned head, __gm__ nvme::Completion* dst) {
-        return transfer(false, MFLASHKV_URMA_CQ, head * sizeof(*dst), dst, sizeof(*dst));
+    __aicore__ bool read_cq(unsigned head, __gm__ nvme::Completion* dst, unsigned n) {
+        return transfer(false, MFLASHKV_URMA_CQ, head * sizeof(*dst), dst, n * sizeof(*dst));
     }
     __aicore__ bool ring(bool sq, __gm__ Doorbell* value) {
         return transfer(true, sq ? MFLASHKV_URMA_SQDB : MFLASHKV_URMA_CQDB, 0, &value->value, 4);

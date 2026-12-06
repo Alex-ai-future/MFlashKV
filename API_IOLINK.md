@@ -61,7 +61,7 @@ Pair the two kernels in stream order, or use an event or graph edge across CUDA 
 
 The policy is selected at enqueue or capture time and applies to all waves on all links in that call. Writes read only the NVMe CQ during completion. Each wave's timeout starts when its NVMe commands are published. For the first wave, this includes the interval between submit and finish.
 
-With `Fused`, a destination can be modified before its final NVMe CQE arrives. Read the results after the finish dependency. [CUDA RDMA ordering](DESIGN.md#cuda-rdma-ordering)
+With `Fused`, a destination can be modified before its final NVMe CQE arrives. Read the results after the finish dependency.
 
 ### Cleanup and diagnostics
 
@@ -89,7 +89,7 @@ int read_ascend(const mflashkv::IoBatch* batches, uint32_t n, aclrtStream stream
 }
 ```
 
-Use one ordered ACL stream for the pair. One AIV worker drives each link. Finish polls the NVMe CQ, fetches the payload of each successful read and waits for that transfer before publishing `Success`. `LinkOptions::max_polls` bounds stale NVMe CQ polls per wave. Use `aclrtSynchronizeStream` to wait for an ordinary stream run. [Ascend UDMA ordering](DESIGN.md#ascend-udma-ordering)
+Use one ordered ACL stream for the pair. One AIV worker drives each link. Finish reads NVMe CQ snapshots and fetches the pages of successful commands as a group. Each request keeps its own destination address. The worker publishes `Success` once the group completes and its data is visible. `LinkOptions::max_polls` bounds stale NVMe CQ polls per wave. Use `aclrtSynchronizeStream` to wait for an ordinary stream run.
 
 ### Cleanup and diagnostics
 
